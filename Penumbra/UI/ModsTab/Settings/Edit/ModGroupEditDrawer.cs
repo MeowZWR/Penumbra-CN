@@ -71,13 +71,13 @@ public sealed class ModGroupEditDrawer(
 
         using var id = Im.Id.Push("ge"u8);
         foreach (var (groupIdx, group) in mod.Groups.Index())
-            DrawGroup(cache, group, groupIdx);
+            DrawGroup(cache, mod, group, groupIdx);
 
         while (ActionQueue.TryDequeue(out var action))
             action.Invoke();
     }
 
-    private void DrawGroup(GroupNameCache cache, IModGroup group, int idx)
+    private void DrawGroup(GroupNameCache cache, Mod mod, IModGroup group, int idx)
     {
         using var id = Im.Id.Push(idx);
         if (!config.EnableExtendedFeatures)
@@ -110,7 +110,27 @@ public sealed class ModGroupEditDrawer(
         var headerMax = new Vector2(cardMax.X, cardMin.Y + Im.Style.FrameHeight);
         if (Im.InvisibleButton("##header"u8, new Rectangle(new Vector2(cardMin.X, cardMin.Y), headerMax)))
             state.Collapsed = !state.Collapsed;
-        Im.Tooltip.OnHover(state.Collapsed ? "展开此选项组。"u8 : "折叠此选项组。"u8);
+        else if (Im.Item.RightClicked())
+            ActionQueue.Enqueue(() => ToggleAllCollapsed(mod));
+        Im.Tooltip.OnHover(state.Collapsed
+            ? "展开此选项组。\n右键切换全部组。"u8
+            : "折叠此选项组。\n右键切换全部组。"u8);
+    }
+
+    private void ToggleAllCollapsed(Mod mod)
+    {
+        var collapse = false;
+        foreach (var group in mod.Groups)
+        {
+            if (!_cardStates.TryGetValue(group, out var state) || !state.Collapsed)
+            {
+                collapse = true;
+                break;
+            }
+        }
+
+        foreach (var group in mod.Groups)
+            _cardStates.GetOrCreateValue(group).Collapsed = collapse;
     }
 
     private void DrawGroupBody(GroupNameCache cache, IModGroup group, int idx)
