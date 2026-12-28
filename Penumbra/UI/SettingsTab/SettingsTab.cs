@@ -42,6 +42,8 @@ public sealed class SettingsTab(
 
         main.DrawHeader();
 
+        CommunityResources.Draw(Penumbra.Messager);
+
         using (var header = Im.Tree.HeaderId("常规"u8))
         {
             if (header)
@@ -142,25 +144,23 @@ public sealed class SettingsTab(
             xPos -= Im.Style.ScrollbarSize + Im.Style.FramePadding.X;
 
         Im.Cursor.Position = new Vector2(xPos, 0);
-        SupportButton.DiscordSplit(Penumbra.Messager, new Vector2(width, 0));
+        SupportButton.ReniGuide(Penumbra.Messager, width);
 
-        Im.Cursor.Position = new Vector2(xPos, 1 * Im.Style.FrameHeightWithSpacing);
-        SupportButton.ModSites(Penumbra.Messager, new Vector2(width, 0));
-
-        Im.Cursor.Position = new Vector2(xPos, 2 * Im.Style.FrameHeightWithSpacing);
-        SupportButton.GuideTutorial(Penumbra.Messager, new Vector2(width, 0), () => {
+        Im.Cursor.Position = new Vector2(xPos, Im.Style.FrameHeightWithSpacing);
+        if (ImEx.Button("重启教程"u8, new Vector2(width, 0), "从零开始重启 Penumbra 教程进度。"u8))
+        {
             config.Ephemeral.TutorialStep = 0;
             config.Ephemeral.Save();
-        });
+        }
 
-        Im.Cursor.Position = new Vector2(xPos, 3 * Im.Style.FrameHeightWithSpacing);
+        Im.Cursor.Position = new Vector2(xPos, 2 * Im.Style.FrameHeightWithSpacing);
         UiHelpers.DrawSupportButton(penumbra);
 
-        Im.Cursor.Position = new Vector2(xPos, 4 * Im.Style.FrameHeightWithSpacing);
+        Im.Cursor.Position = new Vector2(xPos, 3 * Im.Style.FrameHeightWithSpacing);
         if (Im.Button("查看更新日志"u8, new Vector2(width, 0)))
             penumbra.ForceChangelogOpen();
 
-        Im.Cursor.Position = new Vector2(xPos, 5 * Im.Style.FrameHeightWithSpacing);
+        Im.Cursor.Position = new Vector2(xPos, 4 * Im.Style.FrameHeightWithSpacing);
         SupportButton.KoFiPatreon(Penumbra.Messager, new Vector2(width, 0));
     }
 

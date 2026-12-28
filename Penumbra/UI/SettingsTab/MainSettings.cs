@@ -31,8 +31,7 @@ public sealed class MainSettings(
 
         DrawRootFolder();
         DrawDirectoryButtons();
-        Im.Line.New();
-        Im.Line.New();
+        Im.FrameDummy();
     }
 
     public void DrawGeneralSettings()
