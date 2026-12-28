@@ -122,6 +122,7 @@ public partial class TexToolsImporter
         }
 
         _currentModDirectory.Refresh();
+        ModSphereMaps.EnsureHidden(_currentModDirectory);
         _modManager.Creator.SplitMultiGroups(_currentModDirectory);
         _modNormalizer.NormalizeUi(_currentModDirectory);
 

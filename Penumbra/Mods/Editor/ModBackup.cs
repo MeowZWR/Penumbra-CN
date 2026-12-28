@@ -132,6 +132,7 @@ public class ModBackup
 
 
             ArchiveUtility.ExtractToDirectory(Name, _mod.ModPath.FullName);
+            ModSphereMaps.EnsureHidden(_mod.ModPath);
             Penumbra.Log.Debug($"Extracted exported file {Name} to {_mod.ModPath.FullName}.");
             modManager.ReloadMod(_mod);
         }

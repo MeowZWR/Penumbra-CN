@@ -308,7 +308,9 @@ public class ModNormalizer(ModManager modManager, Configuration config, SaveServ
             foreach (var dir in Mod.ModPath.EnumerateDirectories())
             {
                 if (dir.FullName.Equals(_oldDirName,           StringComparison.OrdinalIgnoreCase)
-                 || dir.FullName.Equals(_normalizationDirName, StringComparison.OrdinalIgnoreCase))
+                 || dir.FullName.Equals(_normalizationDirName, StringComparison.OrdinalIgnoreCase)
+                 || dir.IsHidden()
+                 || dir.Name.Equals(ModSphereMaps.DirectoryName, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -350,7 +352,9 @@ public class ModNormalizer(ModManager modManager, Configuration config, SaveServ
             foreach (var dir in Mod.ModPath.EnumerateDirectories())
             {
                 if (dir.FullName.Equals(_oldDirName,           StringComparison.OrdinalIgnoreCase)
-                 || dir.FullName.Equals(_normalizationDirName, StringComparison.OrdinalIgnoreCase))
+                 || dir.FullName.Equals(_normalizationDirName, StringComparison.OrdinalIgnoreCase)
+                 || dir.IsHidden()
+                 || dir.Name.Equals(ModSphereMaps.DirectoryName, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }

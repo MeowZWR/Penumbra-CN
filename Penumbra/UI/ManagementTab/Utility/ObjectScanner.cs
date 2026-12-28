@@ -121,6 +121,10 @@ public abstract class ModFileScanner<T>(ModManager mods, LunaLogger log) : Objec
                 {
                     foreach (var directory in mod.ModPath.EnumerateDirectories())
                     {
+                        if (directory.IsHidden()
+                         || directory.Name.Equals(ModSphereMaps.DirectoryName, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
                         foreach (var file in directory.EnumerateNonHiddenFiles().Where(file => DoCreateFile(file.FullName, mod)))
                         {
                             if (token.IsCancellationRequested)

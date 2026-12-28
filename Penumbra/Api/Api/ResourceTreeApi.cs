@@ -32,6 +32,9 @@ public class ResourceTreeApi(ResourceTreeFactory resourceTreeFactory, ObjectMana
 
             Dictionary<int, Dictionary<int, string>> materials = [];
             paths.Add(gameObject.ObjectIndex, materials);
+            if (!sphereMaps.Enabled)
+                continue;
+
             foreach (var node in resourceTree.FlatNodes)
             {
                 if (node.Type is not ResourceType.Mtrl || node.PossibleGamePaths.Length == 0

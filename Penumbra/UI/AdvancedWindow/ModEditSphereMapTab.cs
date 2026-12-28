@@ -19,9 +19,9 @@ public sealed unsafe class ModEditSphereMapTab(
     IDragDropManager dragDropManager,
     Configuration config)
 {
-    private const string DragDropLabel = "SphereMapDragDrop";
-    private const int    SlotCount     = 32;
-    private const float  ImageSize     = 96f;
+    private const string DragDropLabel    = "SphereMapDragDrop";
+    private const int    DefaultSlotCount = 32;
+    private const float  ImageSize        = 96f;
 
     public void Draw()
     {
@@ -30,6 +30,7 @@ public sealed unsafe class ModEditSphereMapTab(
             return;
 
         using var id = Im.Id.Push(mod.Identifier);
+        manager.EnsureLayoutOnRenderThread();
         dragDropManager.CreateImGuiSource(DragDropLabel, m => m.Extensions.Any(IsPng), m =>
         {
             if (!GetPng(m.Files, out var file))
@@ -40,7 +41,7 @@ public sealed unsafe class ModEditSphereMapTab(
         });
 
         Im.TextWrapped(
-            $"槽位 {ModSphereMaps.FirstSlot}-{ModSphereMaps.LastSlot} 可放置本模组专用的球面贴图。点击槽位通过文件选择器或拖放 PNG 图片到槽位进行导入或替换。");
+            $"槽位 {ModSphereMaps.FirstSlot}-{ModSphereMaps.LastSlot} 可放置本模组专用的球面贴图（仅作用于本模组提供的 .mtrl 材质）。点击槽位通过文件选择器或拖放 PNG 图片到槽位进行导入或替换。");
         var busy = manager.IsBusy(mod);
         if (busy)
             ImEx.TextFramed("处理中..."u8, Im.ContentRegion.Available with { Y = 0 }, Colors.PressEnterWarningBg);
@@ -55,10 +56,11 @@ public sealed unsafe class ModEditSphereMapTab(
         var slots     = manager.GetSlots(mod);
         var modArray  = slots is not null ? manager.GetPreview(mod) : null;
         var vanilla   = manager.VanillaHandle;
+        var slotCount = Math.Clamp(manager.Layout?.ArraySize ?? DefaultSlotCount, 0, byte.MaxValue + 1);
         var size      = new Vector2(ImageSize * Im.Style.GlobalScale);
         var spacing   = Im.Style.ItemSpacing.X;
         var columns   = Math.Max(1, (int)((Im.ContentRegion.Available.X + spacing) / (size.X + spacing)));
-        for (var slot = 0; slot < SlotCount; ++slot)
+        for (var slot = 0; slot < slotCount; ++slot)
         {
             if (slot % columns is not 0)
                 Im.Line.Same();

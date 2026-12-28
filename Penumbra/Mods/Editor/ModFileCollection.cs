@@ -113,7 +113,9 @@ public class ModFileCollection : IDisposable
         tok.ThrowIfCancellationRequested();
         ClearFiles();
 
-        foreach (var file in mod.ModPath.EnumerateDirectories().Where(d => !d.IsHidden()).SelectMany(FileExtensions.EnumerateNonHiddenFiles))
+        foreach (var file in mod.ModPath.EnumerateDirectories()
+                     .Where(d => !d.IsHidden() && !d.Name.Equals(ModSphereMaps.DirectoryName, StringComparison.OrdinalIgnoreCase))
+                     .SelectMany(FileExtensions.EnumerateNonHiddenFiles))
         {
             tok.ThrowIfCancellationRequested();
             if (!FileRegistry.FromFile(mod.ModPath, file, out var registry))

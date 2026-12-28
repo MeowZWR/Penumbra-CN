@@ -31,6 +31,9 @@ public sealed class CollectionChange(LunaLogger log)
         /// <seealso cref="Api.TempModManager.OnCollectionChange"/>
         TempModManager = 0,
 
+        /// <seealso cref="Interop.Services.ModSphereMapManager"/>
+        ModSphereMapManager = 0, // 合并上游时保留：模组级球面贴图
+
         /// <seealso cref="Collections.Manager.InheritanceManager.OnCollectionChange" />
         InheritanceManager = 0,
 

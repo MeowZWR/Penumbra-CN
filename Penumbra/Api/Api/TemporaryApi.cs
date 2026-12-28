@@ -119,8 +119,8 @@ public class TemporaryApi(
     public PenumbraApiEc SetTemporarySphereMaps(string tag, Guid collectionId,
         Dictionary<int, Dictionary<int, string>> materials, int priority)
     {
-        var args = ApiHelpers.Args("Tag", tag, "CollectionId", collectionId, "#Materials", materials.Count, "Priority", priority);
-        if (collectionId == Guid.Empty || string.IsNullOrWhiteSpace(tag))
+        var args = ApiHelpers.Args("Tag", tag, "CollectionId", collectionId, "#Materials", materials?.Count ?? -1, "Priority", priority);
+        if (collectionId == Guid.Empty || string.IsNullOrWhiteSpace(tag) || materials is null)
             return ApiHelpers.Return(PenumbraApiEc.InvalidArgument, args);
 
         if (!tempCollections.CollectionById(collectionId, out var collection)

@@ -162,7 +162,7 @@ public sealed class Mod : IMod, IFileSystemValue<Mod>
             .Select(p => p.Value)
             .ToHashSet();
         return ModPath.EnumerateDirectories()
-            .Where(d => !d.IsHidden())
+            .Where(d => !d.IsHidden() && !d.Name.Equals(ModSphereMaps.DirectoryName, StringComparison.OrdinalIgnoreCase))
             .SelectMany(FileExtensions.EnumerateNonHiddenFiles)
             .Select(f => new FullPath(f))
             .Where(f => !modFiles.Contains(f))

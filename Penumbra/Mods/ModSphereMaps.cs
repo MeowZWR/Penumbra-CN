@@ -4,7 +4,6 @@ using Luna;
 using Newtonsoft.Json;
 using OtterTex;
 using Penumbra.Import.Textures;
-using SixLabors.ImageSharp.Processing;
 
 namespace Penumbra.Mods;
 
@@ -62,7 +61,7 @@ public static class ModSphereMaps
 
     private static bool IsInsideDirectory(DirectoryInfo modPath, string fullPath)
     {
-        var dir = GetDirectory(modPath).FullName + Path.DirectorySeparatorChar;
+        var dir = Path.TrimEndingDirectorySeparator(GetDirectory(modPath).FullName) + Path.DirectorySeparatorChar;
         return fullPath.StartsWith(dir, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -111,7 +110,24 @@ public static class ModSphereMaps
 
         dir.Create();
         EnsureHidden(modPath);
-        File.WriteAllText(file, JsonConvert.SerializeObject(table, Formatting.Indented));
+        var tmp = file + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, JsonConvert.SerializeObject(table, Formatting.Indented));
+            File.Move(tmp, file, true);
+        }
+        finally
+        {
+            if (File.Exists(tmp))
+                try
+                {
+                    File.Delete(tmp);
+                }
+                catch
+                {
+                    // ignored
+                }
+        }
     }
 
     /// <summary>
@@ -176,6 +192,9 @@ public static class ModSphereMaps
 
     public static ArrayLayout? ReadLayout(byte[] data)
     {
+        if (data.Length < 0x50)
+            return null;
+
         using var stream = new MemoryStream(data);
         using var r      = new BinaryReader(stream);
         var       header = r.ReadStructure<TexFile.TexHeader>();
@@ -207,24 +226,45 @@ public static class ModSphereMaps
     /// <summary> Convert a PNG to a single slice texture matching the vanilla slice size, mip chain and BC1 format. </summary>
     public static void ImportPng(TextureManager textures, ArrayLayout layout, string pngPath, string targetPath)
     {
-        ScratchImage dds;
+        byte[] rgba;
+        int    width;
+        int    height;
         using (var stream = File.OpenRead(pngPath))
         {
             using var bitmap = CustomBitmap.FromStream(stream);
-            if (bitmap.Width != layout.Width || bitmap.Height != layout.Height)
-                bitmap.Mutate(ctx => ctx.Resize(layout.Width, layout.Height, KnownResamplers.Lanczos3));
-            var (rgba, width, height) = bitmap.GetPixelData();
-            dds = TextureManager.ConvertToDds(rgba, width, height).AsDds!;
+            (rgba, width, height) = bitmap.GetPixelData();
         }
 
-        var compressed = textures.CreateCompressed(dds, layout.MipCount > 1, DXGIFormat.BC1UNorm, CancellationToken.None);
-        if (compressed.Meta.MipLevels != layout.MipCount)
-            throw new InvalidOperationException($"生成的 Mip 层数 ({compressed.Meta.MipLevels}) 与原版 ({layout.MipCount}) 不一致。");
+        if (width != layout.Width || height != layout.Height)
+        {
+            var resized = CustomBitmap.Resize(new RgbaPixelData(width, height, rgba), (layout.Width, layout.Height));
+            (rgba, width, height) = (resized.PixelData, resized.Width, resized.Height);
+        }
+
+        using var dds = TextureManager.ConvertToDds(rgba, width, height).AsDds!;
+        using var compressed = textures.CreateCompressed(dds, layout.MipCount > 1, DXGIFormat.BC1UNorm, CancellationToken.None);
+        if (compressed.Meta.MipLevels < layout.MipCount)
+            throw new InvalidOperationException($"生成的 Mip 层数 ({compressed.Meta.MipLevels}) 少于原版 ({layout.MipCount})。");
 
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
         var tmp = targetPath + ".tmp";
-        TextureManager.SaveTex(tmp, compressed);
-        File.Move(tmp, targetPath, true);
+        try
+        {
+            TextureManager.SaveTex(tmp, compressed);
+            File.Move(tmp, targetPath, true);
+        }
+        finally
+        {
+            if (File.Exists(tmp))
+                try
+                {
+                    File.Delete(tmp);
+                }
+                catch
+                {
+                    // ignored
+                }
+        }
     }
 
     /// <summary> Copy all mips of the declared slots over a copy of the vanilla array. </summary>
@@ -238,6 +278,12 @@ public static class ModSphereMaps
         var ret = (byte[])vanilla.Clone();
         foreach (var (slot, file) in files)
         {
+            if (slot < 0 || slot >= layout.ArraySize)
+            {
+                Penumbra.Log.Warning($"Sphere map slot {slot} is out of range (0..{layout.ArraySize - 1}), skipped.");
+                continue;
+            }
+
             var data = File.ReadAllBytes(file);
             var mips = ReadSlotMips(data, layout);
             if (mips is null)
@@ -255,6 +301,9 @@ public static class ModSphereMaps
 
     private static int[]? ReadSlotMips(byte[] data, ArrayLayout layout)
     {
+        if (data.Length < 0x50)
+            return null;
+
         using var stream = new MemoryStream(data);
         using var r      = new BinaryReader(stream);
         var       header = r.ReadStructure<TexFile.TexHeader>();

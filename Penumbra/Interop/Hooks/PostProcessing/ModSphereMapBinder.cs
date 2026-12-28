@@ -22,6 +22,7 @@ public sealed unsafe class ModSphereMapBinder : IDisposable, IRequiredService
     private const int ContextTextureEntryTexture = 8;
     private const int ContextTextureTableSize    = 256;
     private const int SphereMapTableIndexOffset  = 0x53C;
+    private const int UnexpectedSlotWarningLimit = 256;
 
     private delegate ushort* ModelRendererOnRenderMaterialDelegate(CSModelRenderer* modelRenderer,
         CSModelRenderer.OnRenderMaterialParams2* param, Material* material, uint materialIndex);
@@ -30,6 +31,10 @@ public sealed unsafe class ModSphereMapBinder : IDisposable, IRequiredService
     private readonly ModSphereMapManager                          _manager;
     private readonly CharacterUtility                             _utility;
     private readonly ResourceHandleDestructor                     _resourceHandleDestructor;
+
+    private          int  _loggedInvalidIndex;
+    private          int  _unexpectedSlotHits;
+    private volatile bool _verifiedSlotBinding;
 
     public ModSphereMapBinder(HookManager hooks, ModSphereMapManager manager, CharacterUtility utility,
         ResourceHandleDestructor resourceHandleDestructor)
@@ -44,6 +49,7 @@ public sealed unsafe class ModSphereMapBinder : IDisposable, IRequiredService
 
     public void Dispose()
     {
+        _manager.BeginShutdown();
         _hook?.Dispose();
         _resourceHandleDestructor.Unsubscribe(OnResourceHandleDestructor);
     }
@@ -58,7 +64,7 @@ public sealed unsafe class ModSphereMapBinder : IDisposable, IRequiredService
         uint materialIndex)
     {
         var ret = _hook!.Original(modelRenderer, param, material, materialIndex);
-        if (_manager.Active && material is not null && material->MaterialResourceHandle is not null)
+        if ((_manager.Active || _manager.HasOwnTextures) && material is not null && material->MaterialResourceHandle is not null)
             Bind(material);
         return ret;
     }
@@ -75,23 +81,41 @@ public sealed unsafe class ModSphereMapBinder : IDisposable, IRequiredService
 
         var index = *(uint*)((byte*)utility + SphereMapTableIndexOffset);
         if (index >= ContextTextureTableSize)
+        {
+            if (Interlocked.Exchange(ref _loggedInvalidIndex, 1) == 0)
+                Penumbra.Log.Warning(
+                    $"[ModSphereMapBinder] Unexpected sphere map table index {index} at CharacterUtility+0x{SphereMapTableIndexOffset:X}; game struct offsets may have changed.");
             return;
+        }
 
         var slot = (nint*)((byte*)threadLocals->GraphicsKernelContext
           + ContextTextureTableOffset
           + index * ContextTextureEntrySize
           + ContextTextureEntryTexture);
         var defaultTexture = (nint)utility->SphereDArrayTexResource->CsHandle.Texture;
-        var texture        = _manager.GetTexture(material->MaterialResourceHandle);
+        var active         = _manager.Active;
+        var texture        = active ? _manager.GetTexture(material->MaterialResourceHandle) : nint.Zero;
         if (texture == nint.Zero)
             texture = defaultTexture;
 
         var current = *slot;
         if (current == texture)
+        {
+            if (active && current != nint.Zero)
+                _verifiedSlotBinding = true;
             return;
+        }
 
         // Entries holding neither the default texture nor a mod array are left untouched.
         if (current == defaultTexture || _manager.IsOwnTexture(current))
-            *slot = texture;
+        {
+            *slot                = texture;
+            _verifiedSlotBinding = true;
+        }
+        else if (active && !_verifiedSlotBinding && Interlocked.Increment(ref _unexpectedSlotHits) == UnexpectedSlotWarningLimit)
+        {
+            Penumbra.Log.Warning(
+                $"[ModSphereMapBinder] Context texture table slot {index} did not match default sphere map after {UnexpectedSlotWarningLimit} draws; game struct offsets may have changed.");
+        }
     }
 }

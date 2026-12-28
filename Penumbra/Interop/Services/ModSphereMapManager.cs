@@ -1,9 +1,11 @@
+using Dalamud.Interface;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using Luna;
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
+using Penumbra.Collections;
 using Penumbra.Collections.Manager;
 using Penumbra.Communication;
 using Penumbra.GameData.Data;
@@ -19,12 +21,16 @@ namespace Penumbra.Interop.Services;
 /// <summary> Builds and owns one sphere map array per mod with a slot table, and maps materials to the mod that provides them. </summary>
 public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
 {
-    private const int ReleaseDelayFrames = 10;
-    private const int IdleFrames         = 1800;
+    private const int ReleaseDelayFrames    = 10;
+    private const int IdleFrames            = 1800;
+    private const int MaxReadbackFailures   = 3;
+    private const int ReadbackRetryInterval = 60;
+    private const int ShutdownDrainDelayMs  = 50;
 
     private readonly ModManager          _modManager;
     private readonly Configuration       _config;
     private readonly IFramework          _framework;
+    private readonly IUiBuilder          _uiBuilder;
     private readonly TextureManager      _textures;
     private readonly CharacterUtility    _utility;
     private readonly CommunicatorService _communicator;
@@ -49,93 +55,168 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
     private volatile int               _generation;
     private long                       _frame;
     private long                       _temporaryOrder;
+    private long                       _nextReadbackFrame;
+    private int                        _ownTextureCount;
+    private int                        _readbackScheduled;
+    private int                        _readbackFailures;
     private volatile bool              _active;
+    private volatile bool              _shuttingDown;
+    private volatile bool              _disposed;
 
-    public ModSphereMapManager(ModManager modManager, Configuration config, IFramework framework, TextureManager textures,
-        CharacterUtility utility, CommunicatorService communicator)
+    public ModSphereMapManager(ModManager modManager, Configuration config, IFramework framework, IUiBuilder uiBuilder,
+        TextureManager textures, CharacterUtility utility, CommunicatorService communicator)
     {
         _modManager   = modManager;
         _config       = config;
         _framework    = framework;
+        _uiBuilder    = uiBuilder;
         _textures     = textures;
         _utility      = utility;
         _communicator = communicator;
 
         _communicator.ModDiscoveryFinished.Subscribe(OnModDiscoveryFinished, ModDiscoveryFinished.Priority.ModSphereMapManager);
         _communicator.ModPathChanged.Subscribe(OnModPathChanged, ModPathChanged.Priority.ModSphereMapManager);
+        _communicator.CollectionChange.Subscribe(OnCollectionChange, CollectionChange.Priority.ModSphereMapManager);
         _framework.Update += OnFrameworkUpdate;
         OnModDiscoveryFinished();
     }
 
+    /// <summary> Stop binding new mod sphere maps so render threads can restore the default texture before disposal. </summary>
+    public void BeginShutdown()
+    {
+        _shuttingDown = true;
+        _active       = false;
+    }
+
     public void Dispose()
     {
-        _active = false;
+        _disposed     = true;
+        _shuttingDown = true;
+        _active       = false;
         _framework.Update -= OnFrameworkUpdate;
+        _uiBuilder.Draw   -= OnUiDrawReadback;
+        Interlocked.Exchange(ref _readbackScheduled, 0);
         _communicator.ModDiscoveryFinished.Unsubscribe(OnModDiscoveryFinished);
         _communicator.ModPathChanged.Unsubscribe(OnModPathChanged);
+        _communicator.CollectionChange.Unsubscribe(OnCollectionChange);
         foreach (var entry in _entries.Values)
-        {
-            entry.Removed = true;
-            Release(entry);
-        }
+            Retire(entry);
 
         _entries.Clear();
         lock (_temporaryLock)
         {
             foreach (var entry in _temporaryEntries)
-            {
-                entry.Removed = true;
-                Release(entry);
-            }
+                Retire(entry);
 
             _temporaryRegistrations.Clear();
             _temporaryMaterials = new Dictionary<TemporaryMaterialKey, Entry>();
             _temporaryEntries   = [];
         }
         _materials.Clear();
+
+        List<(SafeTextureHandle Handle, nint Preview, nint Texture, long Frame)> pending;
         lock (_pendingReleases)
         {
-            foreach (var (handle, preview, _, _) in _pendingReleases)
-                Free(handle, preview);
+            pending = [.. _pendingReleases];
             _pendingReleases.Clear();
         }
 
+        // Allow any in-flight render pass that captured a non-refcounted Kernel.Texture* to finish before DecRef.
+        if (pending.Count > 0 && Volatile.Read(ref _ownTextureCount) > 0)
+            Thread.Sleep(ShutdownDrainDelayMs);
+
+        foreach (var (handle, preview, _, _) in pending)
+            Free(handle, preview);
+
         _ownTextures.Clear();
+        Volatile.Write(ref _ownTextureCount, 0);
     }
 
     /// <summary> Whether any mod array may currently be bound. Read by render threads. </summary>
     public bool Active
         => _active;
 
-    private bool Enabled
-        => _config.Main.EnableMods && _config.Advanced.EnableExtendedFeatures;
+    /// <summary> Whether any custom sphere map textures are currently alive. Read by render threads. </summary>
+    public bool HasOwnTextures
+        => Volatile.Read(ref _ownTextureCount) > 0;
+
+    public bool Enabled
+        => !_disposed && !_shuttingDown && _config.Main.EnableMods && _config.Advanced.EnableExtendedFeatures;
 
     public ModSphereMaps.ArrayLayout? Layout
+        => Volatile.Read(ref _layout);
+
+    /// <summary> Read the vanilla array immediately when already executing on the UI/render thread. </summary>
+    public void EnsureLayoutOnRenderThread()
     {
-        get
+        if (_disposed || Volatile.Read(ref _layout) is not null)
+            return;
+        if (Volatile.Read(ref _readbackFailures) >= MaxReadbackFailures)
+            return;
+        if (Volatile.Read(ref _frame) < Volatile.Read(ref _nextReadbackFrame))
+            return;
+
+        TryReadVanillaOnRenderThread();
+    }
+
+    /// <summary> Schedule a one-shot vanilla GPU texture readback on the UI/render thread. </summary>
+    public void RequestLayout()
+    {
+        if (_disposed || !_utility.Ready || Volatile.Read(ref _layout) is not null)
+            return;
+        if (Volatile.Read(ref _readbackFailures) >= MaxReadbackFailures)
+            return;
+        if (Volatile.Read(ref _frame) < Volatile.Read(ref _nextReadbackFrame))
+            return;
+
+        if (Interlocked.CompareExchange(ref _readbackScheduled, 1, 0) != 0)
+            return;
+
+        _uiBuilder.Draw += OnUiDrawReadback;
+    }
+
+    private void OnUiDrawReadback()
+    {
+        _uiBuilder.Draw -= OnUiDrawReadback;
+        Interlocked.Exchange(ref _readbackScheduled, 0);
+        TryReadVanillaOnRenderThread();
+    }
+
+    private void TryReadVanillaOnRenderThread()
+    {
+        if (_disposed || Volatile.Read(ref _layout) is not null)
+            return;
+
+        // Read back from the loaded GPU texture on the render thread; Lumina fails to read this array from SqPack.
+        var handle = (TextureResourceHandle*)_utility.DefaultSphereDArrayResource;
+        if (handle is null || handle->Texture is null)
+            return;
+
+        try
         {
-            if (_layout is not null || _layoutError is not null)
-                return _layout;
+            var vanilla = ReadVanilla(handle);
+            var layout  = ModSphereMaps.ReadLayout(vanilla);
+            if (layout is null)
+                throw new InvalidOperationException("回读的原版球面贴图布局无法识别。");
 
-            // Read back from the loaded GPU texture; Lumina fails to read this array from SqPack.
-            var handle = (TextureResourceHandle*)_utility.DefaultSphereDArrayResource;
-            if (handle is null || handle->Texture is null)
-                return null;
-
-            try
-            {
-                _vanilla = ReadVanilla(handle);
-                _layout  = ModSphereMaps.ReadLayout(_vanilla);
-                if (_layout is null)
-                    throw new InvalidOperationException("回读的原版球面贴图布局无法识别。");
-            }
-            catch (Exception ex)
-            {
-                _layoutError = ex is InvalidOperationException ? ex.Message : "无法读取原版球面贴图数组。";
-                Penumbra.Log.Error($"Could not read vanilla {GamePaths.Tex.SphereDArray}:\n{ex}");
-            }
-
-            return _layout;
+            _vanilla = vanilla;
+            Volatile.Write(ref _layoutError,      null);
+            Volatile.Write(ref _readbackFailures, 0);
+            Volatile.Write(ref _layout,           layout);
+        }
+        catch (InvalidOperationException ex)
+        {
+            Volatile.Write(ref _readbackFailures, MaxReadbackFailures);
+            Volatile.Write(ref _layoutError,      ex.Message);
+            Penumbra.Log.Error($"Could not read vanilla {GamePaths.Tex.SphereDArray}:\n{ex}");
+        }
+        catch (Exception ex)
+        {
+            var failures = Interlocked.Increment(ref _readbackFailures);
+            Volatile.Write(ref _nextReadbackFrame, Volatile.Read(ref _frame) + ReadbackRetryInterval);
+            if (failures >= MaxReadbackFailures)
+                Volatile.Write(ref _layoutError, "无法读取原版球面贴图数组。");
+            Penumbra.Log.Error($"Could not read vanilla {GamePaths.Tex.SphereDArray} (attempt {failures}/{MaxReadbackFailures}):\n{ex}");
         }
     }
 
@@ -160,17 +241,20 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
         => materialResourceHandle == nint.Zero ? null : FindEntry((MaterialResourceHandle*)materialResourceHandle)?.Files;
 
     /// <summary> Replace one temporary sphere-map registration for a collection. </summary>
-    public bool SetTemporary(string tag, LocalCollectionId collection, IReadOnlyDictionary<int, Dictionary<int, string>> materials,
+    public bool SetTemporary(string tag, LocalCollectionId collection, IReadOnlyDictionary<int, Dictionary<int, string>>? materials,
         int priority)
     {
-        if (string.IsNullOrWhiteSpace(tag) || collection.Id == 0)
+        if (_disposed || string.IsNullOrWhiteSpace(tag) || collection.Id == 0 || materials is null)
             return false;
 
-        Dictionary<int, IReadOnlyDictionary<int, string>> normalized = [];
+        Dictionary<int, (IReadOnlyDictionary<int, string> Files, string Signature)> normalized = [];
         try
         {
             foreach (var (materialCrc, slots) in materials)
             {
+                if (slots is null)
+                    return false;
+
                 Dictionary<int, string> files = [];
                 foreach (var (slot, path) in slots)
                 {
@@ -184,7 +268,11 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
                 }
 
                 if (files.Count > 0)
-                    normalized[materialCrc] = files;
+                {
+                    var signature = string.Join('\n', files.OrderBy(static pair => pair.Key)
+                        .Select(static pair => $"{pair.Key}:{pair.Value}"));
+                    normalized[materialCrc] = (files, signature);
+                }
             }
         }
         catch
@@ -192,50 +280,101 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
             return false;
         }
 
-        var key = new TemporaryRegistrationKey(tag, collection.Id, priority);
+        var key     = new TemporaryRegistrationKey(tag, collection.Id, priority);
+        var changed = false;
         lock (_temporaryLock)
         {
-            RemoveTemporaryRegistration(key);
-            if (normalized.Count > 0)
+            if (normalized.Count is 0)
             {
+                changed = RemoveTemporaryRegistration(key);
+                if (changed)
+                    RebuildTemporarySnapshots();
+            }
+            else if (_temporaryRegistrations.TryGetValue(key, out var existing) && IsRegistrationUnchanged(existing, normalized))
+            {
+                return true;
+            }
+            else
+            {
+                var reusable = new Dictionary<string, Entry>(StringComparer.Ordinal);
+                if (existing is not null)
+                {
+                    foreach (var oldEntry in existing.Materials.Values)
+                    {
+                        if (!oldEntry.Removed && oldEntry.LoadError is null && oldEntry.Signature is not null)
+                            reusable.TryAdd(oldEntry.Signature, oldEntry);
+                    }
+                }
+
                 var order       = ++_temporaryOrder;
                 var bySignature = new Dictionary<string, Entry>(StringComparer.Ordinal);
                 Dictionary<int, Entry> entries = [];
                 var entryIndex = 0;
-                foreach (var (materialCrc, files) in normalized)
+                foreach (var (materialCrc, (files, signature)) in normalized)
                 {
-                    var signature = string.Join('\n', files.OrderBy(static pair => pair.Key)
-                        .Select(static pair => $"{pair.Key}:{pair.Value}"));
                     if (!bySignature.TryGetValue(signature, out var entry))
                     {
-                        entry = new Entry($"temporary sphere maps {tag}/{collection.Id}/{priority}/{entryIndex++}", files, files);
+                        if (!reusable.TryGetValue(signature, out entry))
+                            entry = new Entry($"temporary sphere maps {tag}/{collection.Id}/{priority}/{entryIndex++}", files, files, signature);
                         bySignature.Add(signature, entry);
                     }
 
                     entries[materialCrc] = entry;
                 }
 
-                _temporaryRegistrations.Add(key, new TemporaryRegistration(priority, order, entries));
-            }
+                if (existing is not null)
+                {
+                    var kept = new HashSet<Entry>(entries.Values);
+                    foreach (var oldEntry in existing.Materials.Values.Distinct())
+                    {
+                        if (!kept.Contains(oldEntry))
+                            Retire(oldEntry);
+                    }
+                }
 
-            RebuildTemporarySnapshots();
+                _temporaryRegistrations[key] = new TemporaryRegistration(priority, order, entries);
+                RebuildTemporarySnapshots();
+                changed = true;
+            }
         }
 
-        Invalidate();
+        if (changed)
+            Invalidate();
+        return true;
+    }
+
+    private static bool IsRegistrationUnchanged(TemporaryRegistration existing,
+        IReadOnlyDictionary<int, (IReadOnlyDictionary<int, string> Files, string Signature)> normalized)
+    {
+        if (existing.Materials.Count != normalized.Count)
+            return false;
+
+        foreach (var (materialCrc, (_, signature)) in normalized)
+        {
+            if (!existing.Materials.TryGetValue(materialCrc, out var oldEntry)
+             || oldEntry.Removed
+             || oldEntry.LoadError is not null
+             || !string.Equals(oldEntry.Signature, signature, StringComparison.Ordinal))
+                return false;
+        }
+
         return true;
     }
 
     /// <summary> Remove all temporary sphere-map registrations for a deleted collection. </summary>
     public void RemoveTemporary(LocalCollectionId collection)
     {
+        var removed = false;
         lock (_temporaryLock)
         {
             foreach (var key in _temporaryRegistrations.Keys.Where(key => key.CollectionId == collection.Id).ToArray())
-                RemoveTemporaryRegistration(key);
-            RebuildTemporarySnapshots();
+                removed |= RemoveTemporaryRegistration(key);
+            if (removed)
+                RebuildTemporarySnapshots();
         }
 
-        Invalidate();
+        if (removed)
+            Invalidate();
     }
 
     public bool IsBusy(Mod mod)
@@ -254,27 +393,32 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
 
     private TextureResourceHandle* Touch(Entry entry)
     {
-        entry.LastUse   = _frame;
+        Volatile.Write(ref entry.LastUse, Volatile.Read(ref _frame));
         entry.Requested = true;
         return entry.Preview;
     }
 
     public void Import(Mod mod, int slot, string pngPath)
     {
-        if (!ModSphereMaps.IsEditableSlot(slot) || IsBusy(mod))
+        if (_disposed || !ModSphereMaps.IsEditableSlot(slot) || IsBusy(mod))
             return;
 
         var layout = Layout;
         if (layout is null)
         {
-            _errors[mod.Identifier] = _layoutError ?? "原版球面贴图尚未加载。";
+            RequestLayout();
+            _errors[mod.Identifier] = Volatile.Read(ref _layoutError) ?? "正在读取原版球面贴图，请稍候重试。";
             return;
         }
 
         _errors.Remove(mod.Identifier);
         var modPath = mod.ModPath;
-        _imports[mod.Identifier] = Task.Run(() =>
+        var modId   = mod.Identifier;
+        _imports[modId] = Task.Run(() =>
         {
+            if (_disposed || !Directory.Exists(modPath.FullName))
+                return;
+
             var relativePath = ModSphereMaps.SlotRelativePath(slot);
             ModSphereMaps.ImportPng(_textures, layout, pngPath, ModSphereMaps.ResolvePath(modPath, relativePath));
             var table = ModSphereMaps.LoadTable(modPath);
@@ -282,13 +426,18 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
             ModSphereMaps.SaveTable(modPath, table);
         }).ContinueWith(t => _framework.RunOnFrameworkThread(() =>
         {
+            if (_disposed)
+                return;
+
             if (t.Exception is { } ex)
             {
                 Penumbra.Log.Error($"Could not import sphere map {pngPath} into slot {slot} of {modPath.Name}:\n{ex}");
-                _errors[mod.Identifier] = $"导入失败：{ex.InnerException?.Message ?? ex.Message}";
+                _errors[modId] = $"导入失败：{ex.InnerException?.Message ?? ex.Message}";
             }
 
-            Reload(modPath);
+            if (_modManager.TryGetMod(modPath.Name, string.Empty, out var currentMod)
+             && currentMod.ModPath.FullName.Equals(modPath.FullName, StringComparison.OrdinalIgnoreCase))
+                Reload(modPath);
         }), TaskScheduler.Default).Unwrap();
     }
 
@@ -322,7 +471,7 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
         var generation = _generation;
         if (!_materials.TryGetValue((nint)material, out var cached) || cached.Generation != generation)
         {
-            cached               = (FindEntry(material), generation);
+            cached                     = (FindEntry(material), generation);
             _materials[(nint)material] = cached;
         }
 
@@ -330,7 +479,7 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
         if (entry is null || entry.Removed)
             return nint.Zero;
 
-        entry.LastUse   = _frame;
+        Volatile.Write(ref entry.LastUse, Volatile.Read(ref _frame));
         entry.Requested = true;
         return entry.Texture;
     }
@@ -353,20 +502,47 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
                 return temporary;
             name = actualPath;
         }
-        if (!Utf8GamePath.IsRooted(name))
+
+        if (_basePath.Length is 0 || !Utf8GamePath.IsRooted(name))
             return null;
 
-        return FindEntry(Encoding.UTF8.GetString(name).Replace('\\', '/'));
+        Span<char> buffer = stackalloc char[512];
+        if (name.Length <= buffer.Length)
+        {
+            var length = Encoding.UTF8.GetChars(name, buffer);
+            var chars  = buffer[..length];
+            chars.Replace('\\', '/');
+            return FindEntry(chars);
+        }
+
+        return FindEntry(Encoding.UTF8.GetString(name).Replace('\\', '/').AsSpan());
     }
 
     private Entry? FindEntry(string path)
+        => FindEntry(path.AsSpan());
+
+    private Entry? FindEntry(ReadOnlySpan<char> path)
     {
         var basePath = _basePath;
-        if (basePath.Length is 0 || !path.StartsWith(basePath, StringComparison.OrdinalIgnoreCase))
+        if (basePath.Length is 0 || !path.StartsWith(basePath.AsSpan(), StringComparison.OrdinalIgnoreCase))
             return null;
 
-        var end = path.IndexOf('/', basePath.Length);
-        return end > basePath.Length ? _entries.GetValueOrDefault(path[basePath.Length..end]) : null;
+        var rest = path[basePath.Length..];
+        var end  = MemoryExtensions.IndexOf(rest, '/');
+        if (end <= 0)
+            return null;
+
+        return _entries.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(rest[..end], out var entry)
+            ? entry
+            : null;
+    }
+
+    private void OnCollectionChange(in CollectionChange.Arguments arguments)
+    {
+        if (arguments.Type is CollectionType.Temporary or CollectionType.Inactive
+         && arguments.NewCollection is null
+         && arguments.OldCollection is not null)
+            RemoveTemporary(arguments.OldCollection.Identity.LocalId);
     }
 
     private void OnModDiscoveryFinished()
@@ -400,16 +576,15 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
         Invalidate();
     }
 
-    private void RemoveTemporaryRegistration(TemporaryRegistrationKey key)
+    private bool RemoveTemporaryRegistration(TemporaryRegistrationKey key)
     {
         if (!_temporaryRegistrations.Remove(key, out var registration))
-            return;
+            return false;
 
         foreach (var entry in registration.Materials.Values.Distinct())
-        {
-            entry.Removed = true;
-            Release(entry);
-        }
+            Retire(entry);
+
+        return true;
     }
 
     private void RebuildTemporarySnapshots()
@@ -435,9 +610,8 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
 
     private void RemoveEntry(Entry entry)
     {
-        entry.Removed = true;
         _entries.TryRemove(new KeyValuePair<string, Entry>(entry.Name, entry));
-        Release(entry);
+        Retire(entry);
     }
 
     private void Invalidate()
@@ -446,7 +620,22 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
         _materials.Clear();
     }
 
+    private void Retire(Entry entry)
+    {
+        lock (entry)
+        {
+            entry.Removed = true;
+            ReleaseLocked(entry);
+        }
+    }
+
     private void Release(Entry entry)
+    {
+        lock (entry)
+            ReleaseLocked(entry);
+    }
+
+    private void ReleaseLocked(Entry entry)
     {
         var handle  = entry.TextureHandle;
         var preview = entry.Preview;
@@ -458,7 +647,8 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
             return;
 
         lock (_pendingReleases)
-            _pendingReleases.Add((handle ?? SafeTextureHandle.CreateInvalid(), (nint)preview, texture, _frame + ReleaseDelayFrames));
+            _pendingReleases.Add((handle ?? SafeTextureHandle.CreateInvalid(), (nint)preview, texture,
+                Volatile.Read(ref _frame) + ReleaseDelayFrames));
     }
 
     private static void Free(SafeTextureHandle handle, nint preview)
@@ -470,8 +660,8 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
 
     private void OnFrameworkUpdate(IFramework framework)
     {
-        ++_frame;
-        var enabled = Enabled && _utility.Ready;
+        var frame            = Interlocked.Increment(ref _frame);
+        var enabled          = Enabled && _utility.Ready;
         var temporaryEntries = Volatile.Read(ref _temporaryEntries);
         _active = enabled && (!_entries.IsEmpty || temporaryEntries.Length > 0);
         foreach (var entry in _entries.Values.Concat(temporaryEntries))
@@ -479,7 +669,7 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
             if (entry.Removed)
                 continue;
 
-            if (!enabled || entry.TextureHandle is not null && _frame - entry.LastUse > IdleFrames)
+            if (!enabled || entry.TextureHandle is not null && frame - Volatile.Read(ref entry.LastUse) > IdleFrames)
                 Release(entry);
             else if (entry is { TextureHandle: null, Loading: false, Requested: true, LoadError: null })
                 StartLoad(entry);
@@ -489,11 +679,12 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
         {
             for (var i = _pendingReleases.Count - 1; i >= 0; --i)
             {
-                var (handle, preview, texture, frame) = _pendingReleases[i];
-                if (frame > _frame)
+                var (handle, preview, texture, releaseFrame) = _pendingReleases[i];
+                if (releaseFrame > frame)
                     continue;
 
-                _ownTextures.TryRemove(texture, out _);
+                if (texture != nint.Zero && _ownTextures.TryRemove(texture, out _))
+                    Interlocked.Decrement(ref _ownTextureCount);
                 Free(handle, preview);
                 _pendingReleases.RemoveAt(i);
             }
@@ -578,8 +769,11 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
         var layout = Layout;
         if (layout is null || _vanilla is null)
         {
-            if (_layoutError is not null)
-                entry.LoadError = _layoutError;
+            var layoutError = Volatile.Read(ref _layoutError);
+            if (layoutError is not null)
+                entry.LoadError = layoutError;
+            else
+                RequestLayout();
             return;
         }
 
@@ -593,6 +787,9 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
     private void FinishLoad(Entry entry, Task<byte[]> task)
     {
         entry.Loading = false;
+        if (_disposed)
+            return;
+
         if (task.Exception is { } ex)
         {
             Penumbra.Log.Error($"Could not build sphere map array for {entry.Name}:\n{ex}");
@@ -625,12 +822,29 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
             return;
         }
 
-        var texture = (nint)handle.Texture;
-        _ownTextures[texture] = 0;
-        entry.TextureHandle   = handle;
-        entry.Preview         = preview;
-        entry.Texture         = texture;
-        entry.LastUse         = _frame;
+        var committed = false;
+        lock (entry)
+        {
+            if (!_disposed && !entry.Removed && Enabled && _utility.Ready)
+            {
+                var texture = (nint)handle.Texture;
+                if (_ownTextures.TryAdd(texture, 0))
+                    Interlocked.Increment(ref _ownTextureCount);
+                entry.TextureHandle = handle;
+                entry.Preview       = preview;
+                entry.Texture       = texture;
+                Volatile.Write(ref entry.LastUse, Volatile.Read(ref _frame));
+                committed = true;
+            }
+        }
+
+        if (!committed)
+        {
+            NativeMemory.Free(preview);
+            handle.Dispose();
+            return;
+        }
+
         Penumbra.Log.Debug($"Created sphere map array for {entry.Name} with slots {string.Join(", ", entry.Slots.Keys)}.");
     }
 
@@ -672,11 +886,13 @@ public sealed unsafe class ModSphereMapManager : IRequiredService, IDisposable
     private readonly record struct TemporaryMaterialKey(int CollectionId, int MaterialCrc);
     private sealed record TemporaryRegistration(int Priority, long Order, IReadOnlyDictionary<int, Entry> Materials);
 
-    private sealed class Entry(string name, IReadOnlyDictionary<int, string> slots, IReadOnlyDictionary<int, string> files)
+    private sealed class Entry(string name, IReadOnlyDictionary<int, string> slots, IReadOnlyDictionary<int, string> files,
+        string? signature = null)
     {
-        public readonly string                           Name    = name;
-        public readonly IReadOnlyDictionary<int, string> Slots   = slots;
-        public readonly IReadOnlyDictionary<int, string> Files   = files;
+        public readonly string                           Name      = name;
+        public readonly IReadOnlyDictionary<int, string> Slots     = slots;
+        public readonly IReadOnlyDictionary<int, string> Files     = files;
+        public readonly string?                          Signature = signature;
 
         public static Entry ForMod(DirectoryInfo modPath, IReadOnlyDictionary<int, string> slots)
             => new(modPath.Name, slots,

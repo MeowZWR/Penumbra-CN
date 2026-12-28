@@ -65,6 +65,7 @@ public sealed class ModMerger : IDisposable, IConstructedService
 
         try
         {
+            ((List<string>)Warnings).Clear();
             Error = null;
             DataCleanup();
             if (MergeFromMod.HasOptions)
@@ -73,6 +74,9 @@ public sealed class ModMerger : IDisposable, IConstructedService
                 MergeIntoOption(OptionGroupName, OptionName, page);
 
             _duplicates.DeduplicateMod(MergeToMod.ModPath, true);
+            if (ModSphereMaps.LoadTable(MergeFromMod.ModPath).Count > 0)
+                ((List<string>)Warnings).Add(
+                    $"源模组“{MergeFromMod.Name}”包含模组级球面贴图（{ModSphereMaps.DirectoryName}），合并不会自动覆盖目标模组的球面贴图槽位，请按需手动导入。");
         }
         catch (Exception ex)
         {
@@ -342,6 +346,7 @@ public sealed class ModMerger : IDisposable, IConstructedService
             if (dir is null)
                 throw new Exception($"Could not split off mods, unable to create new mod with name {modName}.");
 
+            CopySphereMaps(((Mod)mods[0].Mod).ModPath, dir);
             _mods.AddMod(dir, false);
             result = _mods[^1];
             if (mods.Count is 1)
@@ -414,6 +419,23 @@ public sealed class ModMerger : IDisposable, IConstructedService
         }
 
         return ret;
+    }
+
+    private static void CopySphereMaps(DirectoryInfo sourceModPath, DirectoryInfo targetModPath)
+    {
+        var table = ModSphereMaps.LoadTable(sourceModPath);
+        if (table.Count is 0)
+            return;
+
+        foreach (var (_, relativePath) in table)
+        {
+            var src = ModSphereMaps.ResolvePath(sourceModPath, relativePath);
+            var dst = ModSphereMaps.ResolvePath(targetModPath, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+            File.Copy(src, dst, true);
+        }
+
+        ModSphereMaps.SaveTable(targetModPath, table);
     }
 
     private void DataCleanup()
