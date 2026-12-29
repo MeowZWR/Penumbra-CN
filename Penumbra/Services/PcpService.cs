@@ -161,6 +161,9 @@ public class PcpService : IApiService, IDisposable
     public void Dispose()
         => _communicator.ModPathChanged.Unsubscribe(OnModPathChange);
 
+    public static bool IsExportRestricted(ResourceTree tree)
+        => tree.PlayerRelated && !tree.LocalPlayerRelated && (tree.IsTemporaryCollection || tree.HasExternalFiles);
+
     public async Task<(bool, string)> CreatePcp(ObjectIndex objectIndex, string? modPath, string note = "", CancellationToken cancel = default)
     {
         try
@@ -177,8 +180,11 @@ public class PcpService : IApiService, IDisposable
                         throw new Exception($"Actor {identifier} has no mods applying, nothing to do.");
 
                     cancel.ThrowIfCancellationRequested();
-                    if (_treeFactory.FromCharacter(actor, 0) is not { } tree)
+                    if (_treeFactory.FromCharacter(actor, ResourceTreeFactory.Flags.PopulateObjectTableData) is not { } tree)
                         throw new Exception($"Unable to fetch modded resources for {identifier}.");
+
+                    if (IsExportRestricted(tree))
+                        throw new Exception($"不允许导出 {identifier} 的角色包：不支持导出使用同步或外部临时合集的其他玩家。");
 
                     var meta = new MetaDictionary(collection.ModCollection.MetaCache, actor.Address);
                     return (identifier.CreatePermanent(), tree, meta);
