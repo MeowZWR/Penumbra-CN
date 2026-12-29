@@ -93,12 +93,13 @@ public class ResourceTreeFactory(
         if (!collectionResolveData.Valid)
             return null;
 
-        var localPlayerRelated = cache.IsLocalPlayerRelated(character.GameObject);
+        var localPlayerRelated    = cache.IsLocalPlayerRelated(character.GameObject);
         var (name, anonymizedName, related) = GetCharacterName(character.GameObject);
-        var networked = character.EntityId != EntityId.Invalid;
+        var networked             = character.EntityId != EntityId.Invalid;
+        var isTemporaryCollection = collectionResolveData.ModCollection.Identity.Index < 0;
         var tree = new ResourceTree(name, anonymizedName, character.ObjectIndex, (nint)character.GameObject, (nint)character.DrawObject,
             localPlayerRelated, related, networked, collectionResolveData.ModCollection.Identity.Name,
-            collectionResolveData.ModCollection.Identity.AnonymizedName);
+            collectionResolveData.ModCollection.Identity.AnonymizedName, isTemporaryCollection);
         var globalContext = new GlobalResolveContext(metaFileManager, objectIdentifier, collectionResolveData.ModCollection,
             cache, flags.HasFlag(Flags.WithUiData));
         using (var _ = pathState.EnterInternalResolve())
@@ -117,6 +118,7 @@ public class ResourceTreeFactory(
             ResolveModData(tree);
         }
 
+        tree.HasExternalFiles = HasExternalFiles(tree, config.Main.ModDirectory);
         FilterFullPaths(tree, (flags & Flags.RedactExternalPaths) is not 0 ? config.Main.ModDirectory : null);
         Cleanup(tree);
 
@@ -159,6 +161,18 @@ public class ResourceTreeFactory(
         }
     }
 
+    private static bool HasExternalFiles(ResourceTree tree, string? modDirectory)
+        => !string.IsNullOrEmpty(modDirectory) && tree.FlatNodes.Any(node => IsExternalPath(node.FullPath, modDirectory));
+
+    private static bool IsExternalPath(FullPath fullPath, string? onlyWithinPath)
+    {
+        if (!fullPath.IsRooted || string.IsNullOrEmpty(onlyWithinPath))
+            return false;
+
+        var relPath = Path.GetRelativePath(onlyWithinPath, fullPath.FullName);
+        return relPath == ".." || relPath.StartsWith(ParentDirectoryPrefix) || Path.IsPathRooted(relPath);
+    }
+
     private static void FilterFullPaths(ResourceTree tree, string? onlyWithinPath)
     {
         foreach (var node in tree.FlatNodes)
@@ -175,12 +189,8 @@ public class ResourceTreeFactory(
             if (!fullPath.IsRooted)
                 return ResourceNode.PathStatus.Valid;
 
-            if (onlyWithinPath != null)
-            {
-                var relPath = Path.GetRelativePath(onlyWithinPath, fullPath.FullName);
-                if (relPath == ".." || relPath.StartsWith(ParentDirectoryPrefix) || Path.IsPathRooted(relPath))
-                    return ResourceNode.PathStatus.External;
-            }
+            if (IsExternalPath(fullPath, onlyWithinPath))
+                return ResourceNode.PathStatus.External;
 
             return fullPath.Exists
                 ? ResourceNode.PathStatus.Valid
