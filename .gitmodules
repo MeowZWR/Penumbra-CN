@@ -13,4 +13,4 @@
 [submodule "Luna"]
 	path = Luna
 	url = https://github.com/MeowZWR/Luna.git
-	branch = main
+	branch = cn-1.7.2.5
