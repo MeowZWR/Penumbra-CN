@@ -88,48 +88,57 @@ public class ResourceTreeViewer(
                 using var id = Im.Id.Push(index);
 
                 ImEx.TextFrameAligned($"合集：{(incognito.IncognitoMode ? tree.AnonymizedCollectionName : tree.CollectionName)}");
-                Im.Line.Same();
-                if (ImEx.Button("导出角色包"u8,
-                        "注意：如果角色仍然存在，这将重新计算角色的当前数据，而不会使用缓存数据。"u8))
+                if (PcpService.IsExportRestricted(tree))
                 {
-                    pcpService.CreatePcp((ObjectIndex)tree.GameObjectIndex, null, _note).ContinueWith(t =>
-                    {
-                        var (success, text) = t.Result;
-
-                        if (success)
-                            Penumbra.Messager.NotificationMessage($"已创建 {text}。", NotificationType.Success, false);
-                        else
-                            Penumbra.Messager.NotificationMessage(text, NotificationType.Error, false);
-                    });
-                    _note = string.Empty;
+                    Im.Line.Same();
+                    using var disabledColor = ImGuiColor.Text.Push(Im.Style[ImGuiColor.TextDisabled]);
+                    ImEx.TextFrameAligned("（同步/外部临时合集不支持导出角色包）"u8);
                 }
-
-                Im.Line.SameInner();
-                if (ImEx.Button("导出到..."u8,
-                        "注意：如果角色仍然存在，这将重新计算角色的当前数据，而不会使用缓存数据。"u8))
-                    fileDialog.OpenSavePicker("导出角色包...",
-                        $"Penumbra Mod Packs{{.pcp,.pmp}},{config.Io.PcpExtension},Any File{{.*}}",
-                        PcpService.ModName(tree.Name, _note, DateTime.Now),
-                        config.Io.PcpExtension,
-                        (selected, path) =>
+                else
+                {
+                    Im.Line.Same();
+                    if (ImEx.Button("导出角色包"u8,
+                            "注意：如果角色仍然存在，这将重新计算角色的当前数据，而不会使用缓存数据。"u8))
+                    {
+                        pcpService.CreatePcp((ObjectIndex)tree.GameObjectIndex, null, _note).ContinueWith(t =>
                         {
-                            if (!selected)
-                                return;
+                            var (success, text) = t.Result;
 
-                            pcpService.CreatePcp((ObjectIndex)tree.GameObjectIndex, path, _note).ContinueWith(t =>
+                            if (success)
+                                Penumbra.Messager.NotificationMessage($"已创建 {text}。", NotificationType.Success, false);
+                            else
+                                Penumbra.Messager.NotificationMessage(text, NotificationType.Error, false);
+                        });
+                        _note = string.Empty;
+                    }
+
+                    Im.Line.SameInner();
+                    if (ImEx.Button("导出到..."u8,
+                            "注意：如果角色仍然存在，这将重新计算角色的当前数据，而不会使用缓存数据。"u8))
+                        fileDialog.OpenSavePicker("导出角色包...",
+                            $"Penumbra Mod Packs{{.pcp,.pmp}},{config.Io.PcpExtension},Any File{{.*}}",
+                            PcpService.ModName(tree.Name, _note, DateTime.Now),
+                            config.Io.PcpExtension,
+                            (selected, path) =>
                             {
-                                var (success, text) = t.Result;
+                                if (!selected)
+                                    return;
 
-                                if (success)
-                                    Penumbra.Messager.NotificationMessage($"已创建 {text}。", NotificationType.Success, false);
-                                else
-                                    Penumbra.Messager.NotificationMessage(text, NotificationType.Error, false);
-                            });
-                            _note = string.Empty;
-                        }, config.Io.ExportDirectory, false);
-                Im.Line.SameInner();
-                Im.Item.SetNextWidth(Im.ContentRegion.Available.X);
-                Im.Input.Text("##note"u8, ref _note, "导出备注..."u8);
+                                pcpService.CreatePcp((ObjectIndex)tree.GameObjectIndex, path, _note).ContinueWith(t =>
+                                {
+                                    var (success, text) = t.Result;
+
+                                    if (success)
+                                        Penumbra.Messager.NotificationMessage($"已创建 {text}。", NotificationType.Success, false);
+                                    else
+                                        Penumbra.Messager.NotificationMessage(text, NotificationType.Error, false);
+                                });
+                                _note = string.Empty;
+                            }, config.Io.ExportDirectory, false);
+                    Im.Line.SameInner();
+                    Im.Item.SetNextWidth(Im.ContentRegion.Available.X);
+                    Im.Input.Text("##note"u8, ref _note, "导出备注..."u8);
+                }
 
 
                 using var table = Im.Table.Begin("##ResourceTree"u8, 4,

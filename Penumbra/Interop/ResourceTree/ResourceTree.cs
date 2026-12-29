@@ -26,7 +26,8 @@ public class ResourceTree(
     bool playerRelated,
     bool networked,
     string collectionName,
-    string anonymizedCollectionName)
+    string anonymizedCollectionName,
+    bool isTemporaryCollection)
 {
     public readonly string                Name                     = name;
     public readonly string                AnonymizedName           = anonymizedName;
@@ -38,9 +39,11 @@ public class ResourceTree(
     public readonly bool                  Networked                = networked;
     public readonly string                CollectionName           = collectionName;
     public readonly string                AnonymizedCollectionName = anonymizedCollectionName;
+    public readonly bool                  IsTemporaryCollection    = isTemporaryCollection;
     public readonly List<ResourceNode>    Nodes                    = [];
     public readonly HashSet<ResourceNode> FlatNodes                = [];
 
+    public bool          HasExternalFiles { get; internal set; }
     public int           ModelId;
     public CustomizeData CustomizeData;
     public GenderRace    RaceCode;
